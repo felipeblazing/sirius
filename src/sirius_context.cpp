@@ -961,7 +961,17 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   cuvs_index_cache_ = std::make_unique<sirius::vss::cuvs_index_cache>(*memory_manager_);
 
   // Declare one telemetry device group per GPU so thread/queue telemetry can
-  // nest under its device instead of piling up flat under the engine.
+  // nest under its device instead of piling up flat under the engine. The GPU
+  // memory manager already reflects the configured topology.num_gpus / topology.gpu_ids
+  // selection, unlike the raw hardware topology; active_gpu_ids_ records that selection.
+  active_gpu_ids_.clear();
+  for (auto const* gpu_space :
+       memory_manager_->get_memory_spaces_for_tier(cucascade::memory::Tier::GPU)) {
+    if (gpu_space != nullptr) { active_gpu_ids_.push_back(gpu_space->get_device_id()); }
+  }
+  std::sort(active_gpu_ids_.begin(), active_gpu_ids_.end());
+  active_gpu_ids_.erase(std::unique(active_gpu_ids_.begin(), active_gpu_ids_.end()),
+                        active_gpu_ids_.end());
   telemetry_context_ = sirius::telemetry::telemetry_context::create(
     std::move(quent_context), config_.get_telemetry_config(), memory_manager_.get());
 
@@ -1233,6 +1243,7 @@ void SiriusContext::release_resources() noexcept
   small_pinned_allocator_view_.reset();
   small_pinned_allocator_.reset();
 
+  active_gpu_ids_.clear();
   memory_manager_.reset();
 
   // Owns only a topology copy (no device resources); drop after the components
