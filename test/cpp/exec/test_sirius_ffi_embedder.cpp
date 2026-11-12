@@ -24,6 +24,7 @@
 // Substrait corpus. Spec errors and failed-build rollback live in test_streaming_fragment.cpp
 // and test_sirius_ffi_fragment.cpp.
 
+#include "exec/arrow_result_stream.hpp"  // sirius::exec::export_arrow_result
 #include "sirius/ffi.hpp"
 #include "utils/parquet_fixture_utils.hpp"
 #include "utils/sirius_test_env.hpp"
@@ -32,7 +33,6 @@
 #include <catch.hpp>
 #include <duckdb.hpp>  // IWYU pragma: keep
 #include <duckdb/common/arrow/arrow.hpp>
-#include <duckdb/common/arrow/result_arrow_wrapper.hpp>
 #include <duckdb/common/types/date.hpp>
 #include <duckdb/common/types/decimal.hpp>
 #include <google/protobuf/util/json_util.h>  // DuckDB-vendored: duckdb::google::protobuf
@@ -650,9 +650,10 @@ struct arrow_source {
     auto result = con->Query(sql);
     INFO(sql);
     REQUIRE_FALSE(result->HasError());
-    // The stream's release callback deletes the wrapper.
-    auto* wrapper = new duckdb::ResultArrowArrayStreamWrapper(std::move(result), 1u << 20);
-    return wrapper->stream;
+    // The stream owns the result until released.
+    ArrowArrayStream out{};
+    sirius::exec::export_arrow_result(std::move(result), out, 1u << 20);
+    return out;
   }
 };
 
@@ -1301,7 +1302,7 @@ table read_expected_csv(arrow_source& source, fs::path const& path)
   for (duckdb::idx_t r = 0; r < result->RowCount(); ++r) {
     std::vector<cell> row;
     for (duckdb::idx_t c = 0; c < result->ColumnCount(); ++c) {
-      auto const value = result->GetValue(c, r);
+      auto const value = result->Collection().GetValue(c, r);
       row.push_back(value.IsNull() ? cell{} : cell{value.ToString()});
     }
     rows.push_back(std::move(row));
@@ -1696,11 +1697,11 @@ TEST_CASE("FFI push_arrow feeds an aggregate across batches with nulls",
       "SELECT sum(price)::VARCHAR, count(price), count(*), min(id), max(id) FROM (" +
       batch(1, 200001) + ")");
     REQUIRE_FALSE(r->HasError());
-    return std::vector<std::string>{r->GetValue(0, 0).ToString(),
-                                    r->GetValue(1, 0).ToString(),
-                                    r->GetValue(2, 0).ToString(),
-                                    r->GetValue(3, 0).ToString(),
-                                    r->GetValue(4, 0).ToString()};
+    return std::vector<std::string>{r->Collection().GetValue(0, 0).ToString(),
+                                    r->Collection().GetValue(1, 0).ToString(),
+                                    r->Collection().GetValue(2, 0).ToString(),
+                                    r->Collection().GetValue(3, 0).ToString(),
+                                    r->Collection().GetValue(4, 0).ToString()};
   }();
   auto const actual = result_table(*fragment);
   REQUIRE(actual.size() == 1);

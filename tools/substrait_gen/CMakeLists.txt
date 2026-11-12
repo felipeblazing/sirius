@@ -134,15 +134,15 @@ sirius_substrait_gen_patch(
 set(_substrait_gen_extension_sources
     ${CMAKE_CURRENT_BINARY_DIR}/substrait_extension.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/to_substrait.cpp ${SIRIUS_SUBSTRAIT_SOURCES})
-# The extension TUs build as C++11 exactly like DuckDB itself: DuckDB's C++11
-# objects define static constexpr members (LogicalType::VARCHAR,
-# TableCatalogEntry::Name, ...) out of line, and the same headers compiled as
-# C++17 emit those as inline symbols, which the linker rejects as duplicates.
+# The extension TUs build with the same C++ standard as DuckDB itself (C++17 or
+# newer since DuckDB 2.0; CMAKE_CXX_STANDARD is set by DuckDB's CMakeLists), so
+# static constexpr members (LogicalType::VARCHAR, TableCatalogEntry::Name, ...)
+# have one linkage across DuckDB's objects and these.
 add_library(sirius_substrait_gen_extension OBJECT
             ${_substrait_gen_extension_sources})
 set_target_properties(
   sirius_substrait_gen_extension
-  PROPERTIES CXX_STANDARD 11
+  PROPERTIES CXX_STANDARD 17
              CXX_STANDARD_REQUIRED ON
              CXX_EXTENSIONS OFF)
 # Vendored/generated TUs are not warning-clean (same as

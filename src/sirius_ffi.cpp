@@ -19,7 +19,7 @@
 
 #include "config.hpp"                                    // duckdb::Config::LOG_*
 #include "core_functions_extension.hpp"                  // duckdb::CoreFunctionsExtension
-#include "cudf/cudf_utils.hpp"                           // sirius::get_cudf_type
+#include "cudf/cudf_utils.hpp"                           // sirius::require_cudf_type
 #include "data/data_batch_utils.hpp"                     // sirius::make_data_batch
 #include "data/sirius_converter_registry.hpp"            // sirius::converter_registry
 #include "duckdb/common/arrow/arrow.hpp"                 // ArrowArray, ArrowSchema, ArrowArrayStream
@@ -755,7 +755,7 @@ bool takes_second_copy(const arrow_column_type& from, const sirius::logical_type
   if (from.kind == arrow_kind::utf8_view) { return true; }
   if (to.id() != sirius::type_id::DECIMAL) { return false; }
   return from.scale != static_cast<int>(to.decimal_scale()) ||
-         sirius::get_cudf_type(to).id() != cudf::type_id::DECIMAL128;
+         sirius::require_cudf_type(to).id() != cudf::type_id::DECIMAL128;
 }
 
 // 10^precision - 1, the largest unscaled value of DECIMAL(precision, s).
@@ -806,7 +806,7 @@ std::unique_ptr<cudf::column> arrow_column_to_declared(const ArrowSchema& schema
   host.device_type = ARROW_DEVICE_CPU;
   auto converted   = cudf::from_arrow_host_column(&schema, &host, stream, mr);
 
-  auto const target = sirius::get_cudf_type(to);
+  auto const target = sirius::require_cudf_type(to);
   if (to.id() == sirius::type_id::DECIMAL) {
     // Round or check at the source scale, rescale in 128 bits, then narrow to the declared
     // carrier (decimal64 for DECIMAL(15,2), as the parquet scan produces). The check compares

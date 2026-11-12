@@ -955,7 +955,7 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalAggregate& op)
     // from_duckdb declines; without it the ORDER BY survives to here, and
     // extract_aggregate_expressions would wrap the aggregate in a sorted aggregate that keeps its
     // name, so any_value(x ORDER BY y) would run as MIN(x).
-    if (aggregate.order_bys) {
+    if (aggregate.GetOrderBys()) {
       throw duckdb::NotImplementedException(
         "Aggregates with an ORDER BY clause not supported in GPU");
     }
