@@ -185,6 +185,10 @@ class streaming_fragment {
 
   [[nodiscard]] bool is_result() const { return _spec.outputs.empty(); }
 
+  /// Column names of a result fragment's output, set during build(); empty on a streaming
+  /// fragment.
+  [[nodiscard]] const std::vector<std::string>& result_names() const { return _result_names; }
+
  private:
   enum class phase : std::uint8_t { declared, build_failed, built, running, ran, run_failed };
 
@@ -222,6 +226,7 @@ class streaming_fragment {
   // Pinned-table registry epoch the plan was generated against; run() rejects a changed one.
   std::uint64_t _planned_pin_epoch{0};
   duckdb::vector<sirius::logical_type> _sink_types;
+  std::vector<std::string> _result_names;
   // Inputs that received at least one batch; guarded by _input_mutex, which also serializes
   // sender closes (close_sender).
   std::mutex _input_mutex;

@@ -478,6 +478,17 @@ class SiriusContext : public ClientContextState {
   /// \brief Initialize the Sirius context with the given configuration.
   void initialize(const sirius::parsed_sirius_config& config);
 
+  /// \brief Upstream resource factory for every HOST memory space, replacing cucascade's
+  ///        pinned NUMA allocator. Call before initialize(); it takes effect at the next
+  ///        initialize() and is kept across re-initialization. An empty function restores the
+  ///        default. The factory is called once per host space with (numa_id, capacity), and the
+  ///        resource it returns is called from one thread at a time while the initial pools are
+  ///        built (later pool growth may come from any engine thread).
+  void set_host_upstream_factory(cucascade::memory::DeviceMemoryResourceFactoryFn factory)
+  {
+    host_upstream_factory_ = std::move(factory);
+  }
+
   /**
    * @brief Suppress QueryBegin/QueryEnd side-effects for internal DuckDB connections.
    *
@@ -929,6 +940,8 @@ class SiriusContext : public ClientContextState {
   // release_resources(); RAII restores the variable's prior state on destruction.
   std::optional<sirius::util::env_guard> hw_decompression_env_guard_;
   std::unique_ptr<sirius::memory::sirius_memory_reservation_manager> memory_manager_;
+  // See set_host_upstream_factory().
+  cucascade::memory::DeviceMemoryResourceFactoryFn host_upstream_factory_;
   // GPU ids of memory_manager_'s GPU spaces; see active_gpu_ids().
   std::vector<int> active_gpu_ids_;
   // Session-lifetime cache of GPU-resident, pinned cuVS ANN indexes. Declared

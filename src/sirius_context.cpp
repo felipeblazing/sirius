@@ -953,8 +953,22 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
       "  GPU {}: {} (numa={}, pci={})", gpu.id, gpu.name, gpu.numa_node, gpu.pci_bus_id);
   }
 
-  memory_manager_ = std::make_unique<sirius::memory::sirius_memory_reservation_manager>(
-    config_.get_memory_space_configs());
+  {
+    auto space_configs = config_.get_memory_space_configs();
+    if (host_upstream_factory_) {
+      // An embedder-supplied upstream (sirius::ffi host allocator) backs every host pool. It is
+      // not known to be safe for concurrent pool construction, so the initial pools are built
+      // on one thread.
+      for (auto& space : space_configs) {
+        if (auto* host = std::get_if<cucascade::memory::host_memory_space_config>(&space)) {
+          host->mr_factory_fn        = host_upstream_factory_;
+          host->initial_pool_threads = 1;
+        }
+      }
+    }
+    memory_manager_ =
+      std::make_unique<sirius::memory::sirius_memory_reservation_manager>(std::move(space_configs));
+  }
 
   // Session cache for pinned GPU-resident cuVS ANN indexes. Takes the memory
   // manager so an index build can reserve its GPU footprint through Sirius.

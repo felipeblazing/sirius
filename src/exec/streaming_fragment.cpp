@@ -211,6 +211,10 @@ duckdb::unique_ptr<op::sirius_physical_operator> streaming_fragment::make_result
   if (!prepared) { prepared = synthesize_prepared(subtree->types); }
   // The collector decodes GPU output with prepared->types; a mismatch would misread it.
   _sink_types = sirius::from_duckdb_vec(prepared->types);
+  _result_names.clear();
+  for (auto const& name : duckdb::IdentifiersToStrings(prepared->names)) {
+    _result_names.push_back(name);
+  }
   if (!std::equal(
         _sink_types.begin(), _sink_types.end(), subtree->types.begin(), subtree->types.end())) {
     throw sirius::invalid_input_exception(
