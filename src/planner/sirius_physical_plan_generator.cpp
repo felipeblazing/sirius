@@ -242,6 +242,19 @@ void attach_byte_ranges(sirius::op::scan::parquet_ingestible_table_info& info,
   }
 }
 
+//! Attach embedder-declared row-group selections to the scan's files. Every occurrence of a
+//! selected path carries the selection (it is not split ownership, see scan_row_groups_state).
+void attach_row_groups(sirius::op::scan::parquet_ingestible_table_info& info,
+                       sirius::planner::scan_row_groups_state& selections)
+{
+  info.resolved_file_row_groups.assign(info.resolved_file_paths.size(), std::nullopt);
+  for (std::size_t i = 0; i < info.resolved_file_paths.size(); ++i) {
+    if (auto const* selected = selections.claim(info.resolved_file_paths[i])) {
+      info.resolved_file_row_groups[i] = *selected;
+    }
+  }
+}
+
 //! Fill the parquet bind data from a TABLE_SCAN. Split out from
 //! `build_parquet_table_info` so the iceberg path can populate the same fields into its own
 //! subclass — an iceberg table's data files are parquet, so every field here applies unchanged.
@@ -2062,6 +2075,10 @@ duckdb::unique_ptr<sirius::op::sirius_physical_operator> lower_parquet_scan(
         sirius::planner::scan_byte_ranges_state::kStateKey)) {
     attach_byte_ranges(*table_info, *byte_ranges);
   }
+  if (auto row_groups = context.registered_state->Get<sirius::planner::scan_row_groups_state>(
+        sirius::planner::scan_row_groups_state::kStateKey)) {
+    attach_row_groups(*table_info, *row_groups);
+  }
   return make_gpu_scan_leaf(std::move(table_info), scan, op_params, mode, sirius_ctx.get());
 }
 
@@ -2471,6 +2488,12 @@ sirius_physical_plan_generator::create_plan(duckdb::unique_ptr<duckdb::LogicalOp
   if (auto byte_ranges = context.registered_state->Get<sirius::planner::scan_byte_ranges_state>(
         sirius::planner::scan_byte_ranges_state::kStateKey)) {
     byte_ranges->assert_all_consumed();
+  }
+  // Likewise a declared row-group selection no scan claimed: the embedder asked for a subset
+  // of a file this plan never reads as parquet.
+  if (auto row_groups = context.registered_state->Get<sirius::planner::scan_row_groups_state>(
+        sirius::planner::scan_row_groups_state::kStateKey)) {
+    row_groups->assert_all_consumed();
   }
 
   return plan;

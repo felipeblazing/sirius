@@ -107,6 +107,12 @@ class parquet_ingestible_table_info : public ingestible_table_info {
   /// once across scan instances. One file keeps one entry even when this scan owns several of
   /// its ranges: the bound read view requires one entry per bound file.
   std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> resolved_file_ranges;
+  /// Per-file row-group selections, parallel to @ref resolved_file_paths. An empty outer vector
+  /// or a nullopt entry reads every row group of the file (subject to its byte ranges); an
+  /// engaged entry reads only the listed row-group ordinals (ascending, unique), and an engaged
+  /// empty list reads none. Applied after byte-range ownership and before statistics pruning.
+  /// An ordinal past the file's row-group count is an error at scan time.
+  std::vector<std::optional<std::vector<std::int32_t>>> resolved_file_row_groups;
   duckdb::vector<duckdb::ColumnIndex> column_ids;
   duckdb::vector<duckdb::idx_t> projection_ids;
   duckdb::vector<std::string> names;
@@ -137,6 +143,15 @@ class parquet_ingestible_table_info : public ingestible_table_info {
     return ranges.empty() || std::any_of(ranges.begin(), ranges.end(), [](auto const& range) {
              return range.first == 0 && range.second == 0;
            });
+  }
+
+  /// The row-group selection of file @p index, or nullptr when none was declared for it.
+  [[nodiscard]] const std::vector<std::int32_t>* row_group_selection(std::size_t index) const
+  {
+    if (index >= resolved_file_row_groups.size() || !resolved_file_row_groups[index]) {
+      return nullptr;
+    }
+    return &*resolved_file_row_groups[index];
   }
 
   /// True when any file is read through byte ranges rather than whole.

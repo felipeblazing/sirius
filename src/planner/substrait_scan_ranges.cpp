@@ -22,6 +22,7 @@
 
 #include <google/protobuf/message.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -81,6 +82,54 @@ void scan_byte_ranges_state::assert_all_consumed() const
         "the plan carries {} byte range(s) for '{}' that no scan consumed; executing anyway "
         "would read whole files and duplicate rows across splits",
         ranges.size(),
+        redacted_uri(path));
+    }
+  }
+}
+
+scan_row_groups_state::scan_row_groups_state(
+  std::map<std::string, std::vector<std::int32_t>> selections)
+{
+  for (auto& [path, row_groups] : selections) {
+    auto canonical = canonical_scan_path(path);
+    if (canonical.find("://") != std::string::npos) {
+      throw sirius::invalid_input_exception(
+        "row-group selections are only supported on local parquet files, not '{}'",
+        redacted_uri(path));
+    }
+    for (auto const row_group : row_groups) {
+      if (row_group < 0) {
+        throw sirius::invalid_input_exception(
+          "row-group selection of '{}' names the negative ordinal {}",
+          redacted_uri(path),
+          row_group);
+      }
+    }
+    std::sort(row_groups.begin(), row_groups.end());
+    row_groups.erase(std::unique(row_groups.begin(), row_groups.end()), row_groups.end());
+    if (!_selections.emplace(std::move(canonical), std::move(row_groups)).second) {
+      throw sirius::invalid_input_exception(
+        "'{}' has two row-group selections under different spellings", redacted_uri(path));
+    }
+  }
+}
+
+const std::vector<std::int32_t>* scan_row_groups_state::claim(const std::string& path)
+{
+  auto it = _selections.find(canonical_scan_path(path));
+  if (it == _selections.end()) { return nullptr; }
+  _claimed.insert(it->first);
+  return &it->second;
+}
+
+void scan_row_groups_state::assert_all_consumed() const
+{
+  for (const auto& [path, row_groups] : _selections) {
+    if (_claimed.count(path) == 0) {
+      throw sirius::invalid_input_exception(
+        "a row-group selection ({} row group(s)) was declared for '{}' but no parquet scan of "
+        "the plan reads that file",
+        row_groups.size(),
         redacted_uri(path));
     }
   }

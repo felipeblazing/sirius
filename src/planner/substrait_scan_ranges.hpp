@@ -70,6 +70,37 @@ class scan_byte_ranges_state : public duckdb::ClientContextState {
 };
 
 /**
+ * @brief Per-plan parquet row-group selections declared by an embedder (sirius::ffi).
+ *
+ * A selection names, for one local parquet file, the row-group ordinals a scan of that file may
+ * read. Unlike a byte range it is not split ownership: it applies to EVERY scan of the file in
+ * the plan (a self-join reads the same row groups on both sides), so claims are repeatable. A
+ * selection no scan claimed is still an error — the plan would read nothing the embedder
+ * selected, or the path spelling does not match the plan's.
+ *
+ * Paths are keyed in the same canonical form as byte ranges (`file:` URI forms collapse to the
+ * plain path).
+ */
+class scan_row_groups_state : public duckdb::ClientContextState {
+ public:
+  static constexpr const char* kStateKey = "sirius_scan_row_groups";
+
+  /// @throws sirius::invalid_input_exception on a negative ordinal or a path with a non-`file`
+  ///         URI scheme. Ordinals are sorted and deduplicated; an empty list selects nothing.
+  explicit scan_row_groups_state(std::map<std::string, std::vector<std::int32_t>> selections);
+
+  /// The selection for `path`, or nullptr when the file is read whole. Marks it claimed.
+  [[nodiscard]] const std::vector<std::int32_t>* claim(const std::string& path);
+
+  /// @throws sirius::invalid_input_exception naming a file whose selection no scan claimed.
+  void assert_all_consumed() const;
+
+ private:
+  std::map<std::string, std::vector<std::int32_t>> _selections;
+  std::set<std::string> _claimed;
+};
+
+/**
  * @brief Extracts `path -> byte ranges` from every LocalFiles read in a Substrait plan.
  *
  * Only items carrying a real range (`start`/`length` not both zero) are returned. Every ReadRel

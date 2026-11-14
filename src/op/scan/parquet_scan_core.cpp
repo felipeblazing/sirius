@@ -1750,6 +1750,32 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
                      owned.size());
     row_group_indices = std::move(owned);
   }
+  // Embedder-declared row-group selection (sirius::ffi): keep only the listed ordinals, in file
+  // order. Like a byte-range split, an empty result is a valid empty scan.
+  if (auto const* selected = _info->row_group_selection(file_index)) {
+    auto const total = static_cast<std::int64_t>(metadata.row_groups.size());
+    for (auto const row_group : *selected) {
+      if (row_group < 0 || row_group >= total) {
+        throw sirius::invalid_input_exception(
+          "row-group selection of '{}' names row group {}, but the file has {} row group(s)",
+          file_path,
+          row_group,
+          total);
+      }
+    }
+    std::vector<cudf::size_type> kept;
+    kept.reserve(std::min(row_group_indices.size(), selected->size()));
+    for (auto const row_group : row_group_indices) {
+      if (std::binary_search(selected->begin(), selected->end(), row_group)) {
+        kept.push_back(row_group);
+      }
+    }
+    SIRIUS_LOG_DEBUG("[parquet_gpu_ingestible] row-group selection of {} keeps {} of {}",
+                     file_path,
+                     kept.size(),
+                     row_group_indices.size());
+    row_group_indices = std::move(kept);
+  }
   // Virtual columns are not available to the reader, but physical footer pruning is.
   if (ast_expression && !row_group_indices.empty()) {
     auto const rgs_before = row_group_indices.size();
@@ -2115,6 +2141,13 @@ std::unique_ptr<scan_info> parquet_scan_core::build_file_scan_info(
   if (!_info->reads_whole_file(file_index)) {
     for (auto const& [start, length] : _info->resolved_file_ranges[file_index]) {
       input_identity += "|range=" + std::to_string(start) + "+" + std::to_string(length);
+    }
+  }
+  // Likewise a row-group selection: a subset of the file is not the whole file.
+  if (auto const* selected = _info->row_group_selection(file_index)) {
+    input_identity += "|row_groups=";
+    for (auto const row_group : *selected) {
+      input_identity += std::to_string(row_group) + ",";
     }
   }
   out->set_contract_payload(
