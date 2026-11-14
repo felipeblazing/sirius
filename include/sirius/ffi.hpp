@@ -42,6 +42,126 @@
 namespace sirius::ffi {
 
 class Fragment;
+class PreparedFragment;
+class DeviceBatch;
+
+/// Stable category of a failure raised by any `sirius::ffi` call. Obtained with
+/// `classify_current_exception()` inside a catch block; the exception types themselves are
+/// unchanged (see each method's @throws) and their messages are diagnostics, not an interface.
+enum class ErrorCategory : std::uint8_t {
+  /// Anything not covered below, including engine invariants and unknown exception types.
+  kInternal = 0,
+  /// A bad argument, a call in the wrong state, or a plan/input that does not validate.
+  kInvalidArgument = 1,
+  /// The plan is valid but uses something this engine does not run on the GPU.
+  kUnsupportedPlan = 2,
+  /// A device (GPU) memory allocation or reservation failed.
+  kDeviceOutOfMemory = 3,
+  /// A host allocation failed: the embedder's host allocator returned null, `std::bad_alloc`,
+  /// or DuckDB reported an out-of-memory condition.
+  kHostOutOfMemory = 4,
+  /// A CUDA or device runtime call failed for a reason other than memory.
+  kDeviceError = 5,
+  /// The execution was interrupted by `Context::cancel()`.
+  kCancelled = 6,
+};
+
+/// Category of the exception currently being handled. Call only from inside a catch block
+/// (anywhere else it returns kInternal). Never throws. Classification uses the exception's type
+/// where the engine preserved it and falls back to DuckDB's error type and, last, to fixed
+/// message tokens for failures that crossed a task boundary as text.
+SIRIUS_FFI_EXPORT ErrorCategory classify_current_exception() noexcept;
+
+/// Stable lowercase name of a category ("internal", "invalid_argument", "unsupported_plan",
+/// "device_out_of_memory", "host_out_of_memory", "device_error", "cancelled").
+SIRIUS_FFI_EXPORT const char* error_category_name(ErrorCategory category) noexcept;
+
+/// Embedder-supplied host allocator (the shape of QueryAccel's `HostMemAllocator`). Both
+/// callbacks must be thread-safe and must not throw. `allocate` returns memory aligned to
+/// `alignment` (a power of two) or nullptr when out of memory; `deallocate` receives the pointer
+/// and the same alignment it was allocated with. An allocator is "set" when `allocate` is
+/// non-null (then `deallocate` must be non-null too). `ctx` and the callbacks must stay valid
+/// until the Context is destroyed AND every Arrow array/stream exported from it is released.
+struct HostAllocator {
+  void* ctx{nullptr};
+  void* (*allocate)(void* ctx, std::size_t bytes, std::size_t alignment) noexcept {nullptr};
+  void (*deallocate)(void* ctx, void* pointer, std::size_t alignment) noexcept {nullptr};
+
+  [[nodiscard]] bool is_set() const noexcept { return allocate != nullptr; }
+};
+
+/// Everything `make_context_with_options()` accepts. Aggregate; members are appended only.
+struct ContextOptions {
+  /// YAML config file; empty = built-in defaults.
+  std::string config_path;
+  /// CUDA-visible device ordinals to bring up; empty = whatever the config selects.
+  std::vector<int> gpu_ids;
+  /// Host allocator for the engine's host-side memory; unset = Sirius's own allocators.
+  /// See `docs/ffi_queryaccel_additions.md` for exactly which allocations it covers.
+  HostAllocator host_allocator;
+  /// With a host allocator: register (page-lock) each host pool with CUDA, as Sirius's own
+  /// pinned pools are. When registration fails the pool is used unpinned and
+  /// `HostAllocatorStats::unpinned_pools` counts it.
+  bool pin_host_pools{true};
+};
+
+/// Byte counters of one memory space (a GPU, or the host tier summed over NUMA spaces).
+struct MemoryStats {
+  /// Bytes currently allocated from the space's resource.
+  std::uint64_t current_bytes{0};
+  /// High-water mark of current_bytes since the Context was created.
+  std::uint64_t peak_bytes{0};
+  /// Configured capacity of the space (`usage_limit` / `capacity` in the config).
+  std::uint64_t limit_bytes{0};
+  /// Bytes currently promised to reservations (admission), allocated or not.
+  std::uint64_t reserved_bytes{0};
+};
+
+/// Counters of the embedder's HostAllocator as seen by this Context (all zero when unset).
+struct HostAllocatorStats {
+  /// Successful allocate() calls not yet matched by deallocate().
+  std::uint64_t outstanding_allocations{0};
+  /// Bytes of those allocations (as requested, before any rounding the allocator does).
+  std::uint64_t outstanding_bytes{0};
+  /// High-water mark of outstanding_bytes.
+  std::uint64_t peak_bytes{0};
+  /// Total successful allocate() calls.
+  std::uint64_t total_allocations{0};
+  /// allocate() calls that returned nullptr.
+  std::uint64_t failed_allocations{0};
+  /// Host pools that could not be registered with CUDA and are used unpinned.
+  std::uint64_t unpinned_pools{0};
+};
+
+/// What `Context::leak_report()` found. "Outstanding" is only a leak when the embedder holds
+/// nothing: no Fragment, no DeviceBatch, no unreleased Arrow export, and caches cleared.
+struct LeakReport {
+  /// Device bytes currently allocated, summed over the active GPUs. Zero on an idle engine.
+  std::uint64_t device_bytes{0};
+  /// Bytes currently allocated from the host pools (blocks handed out, not pool capacity).
+  /// Informational: an idle engine keeps standing host structures (read cache, prefetch
+  /// buffers, cuDF's small-buffer slabs, which grow on demand and are retained), so this is
+  /// never zero; compare it with host_baseline_bytes.
+  std::uint64_t host_bytes{0};
+  /// host_bytes as it was when the Context finished bring-up.
+  std::uint64_t host_baseline_bytes{0};
+  /// Fragments (run states) created on this Context and not yet destroyed.
+  std::uint64_t live_fragments{0};
+  /// DeviceBatch handles (and Arrow device arrays exported from them) not yet released.
+  std::uint64_t live_device_batches{0};
+  /// Host Arrow buffers exported through the HostAllocator and not yet released, in bytes.
+  std::uint64_t live_export_bytes{0};
+  /// One line per space plus the counters above, for logs.
+  std::string text;
+
+  /// True when no device memory is allocated and the embedder holds no handle. Host-pool
+  /// bytes are not part of the verdict (see host_bytes).
+  [[nodiscard]] bool clean() const noexcept
+  {
+    return device_bytes == 0 && live_fragments == 0 && live_device_batches == 0 &&
+           live_export_bytes == 0;
+  }
+};
 
 /// Wire transport of an object-store snapshot. `kRdma` requires a build that registers an
 /// S3-over-RDMA backend and is refused otherwise.
@@ -181,15 +301,124 @@ class SIRIUS_FFI_EXPORT Context {
   /// active ids in SiriusContext::initialize). Thread-safe (const).
   [[nodiscard]] std::unique_ptr<std::vector<int>> active_gpu_ids() const;
 
+  // --- Memory (QueryAccel additions) -----------------------------------------------------------
+
+  /// Device memory counters of active GPU `gpu_id`. Thread-safe.
+  /// @throws std::invalid_argument when `gpu_id` is not an active GPU.
+  [[nodiscard]] MemoryStats device_memory_stats(int gpu_id) const;
+
+  /// Host-pool counters, summed over the host memory spaces. Thread-safe.
+  [[nodiscard]] MemoryStats host_memory_stats() const;
+
+  /// Counters of the HostAllocator this Context was created with. Thread-safe.
+  [[nodiscard]] HostAllocatorStats host_allocator_stats() const;
+
+  /// Address of the `rmm::device_async_resource_ref` of active GPU `gpu_id`: Sirius's
+  /// reservation-aware device resource, the same one its operators allocate from. Cast with
+  /// `sirius::ffi::device_resource()` from <sirius/ffi_device.hpp> (which needs rmm headers), or
+  /// `*reinterpret_cast<rmm::device_async_resource_ref*>(addr)`. The pointee lives as long as
+  /// the Context; allocations made through it count in device_memory_stats() and must be freed
+  /// before the Context is destroyed. Allocate with that GPU as the current CUDA device.
+  /// Thread-safe.
+  /// @throws std::invalid_argument when `gpu_id` is not an active GPU.
+  [[nodiscard]] std::uintptr_t device_resource_addr(int gpu_id) const;
+
+  // --- Cache and memory control ----------------------------------------------------------------
+
+  /// Drop the engine's cached data: the scan read cache (cached parquet chunks, with their
+  /// file entries and any pinned ranges) on every I/O context. Waits for the execution slot, so
+  /// it never runs under a query; a query started afterwards re-reads its inputs. Does not
+  /// shrink the host pools (they are fixed-size and never returned) nor DuckDB's parquet footer
+  /// cache. Thread-safe.
+  void clear_caches();
+
+  /// Return unused device memory held by each active GPU's CUDA memory pool to the driver
+  /// (cudaMemPoolTrimTo(pool, 0)). Live allocations are untouched. Thread-safe.
+  /// @return bytes released, summed over GPUs (pool-reserved before minus after).
+  std::uint64_t trim_device_pools();
+
+  /// Snapshot of what is still allocated or held; see LeakReport. Thread-safe; exact only
+  /// when no query is running.
+  [[nodiscard]] LeakReport leak_report() const;
+
+  /// Interrupt the execution in progress on this Context (Fragment::run or execute_substrait*),
+  /// which then throws; `classify_current_exception()` reports kCancelled. The engine polls the
+  /// flag while it waits for pipelines, so cancellation is cooperative, not immediate. The flag
+  /// is cleared when the next build()/run()/execute begins, so a cancel() that arrives while
+  /// nothing runs is lost, and one that arrives between two calls can abort the later one.
+  /// Thread-safe; the only Context member meant to be called while another call is blocked.
+  void cancel() noexcept;
+
  private:
   struct Impl;
   explicit Context(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 
   friend class Fragment;
+  friend class PreparedFragment;
+  friend class DeviceBatch;
   friend SIRIUS_FFI_EXPORT std::unique_ptr<Fragment> make_fragment(Context& context);
+  friend SIRIUS_FFI_EXPORT std::unique_ptr<PreparedFragment> make_prepared_fragment(
+    Context& context);
+  friend SIRIUS_FFI_EXPORT std::unique_ptr<DeviceBatch> make_device_batch_from_table_addr(
+    Context& context, std::uintptr_t cudf_table_addr, int gpu_id);
   friend SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_from_config(
     const std::string& config_path, std::shared_ptr<ObjectStoreConfig> cfg);
+  friend SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_with_options(
+    const ContextOptions& options);
+};
+
+/// One GPU-resident table: a batch of a device-side result, or a table the embedder built. The
+/// data stays on the GPU; this handle shares ownership of it with the engine.
+///
+/// Lifetime: must be destroyed before its Context. An Arrow device array exported from it keeps
+/// the data alive on its own (the handle may be destroyed first), but must also be released
+/// before the Context is destroyed. Not thread-safe; distinct handles are independent. The
+/// handle is the only owner of a pulled batch, so the engine never spills or moves it.
+class SIRIUS_FFI_EXPORT DeviceBatch {
+ public:
+  ~DeviceBatch();
+  DeviceBatch(const DeviceBatch&)            = delete;
+  DeviceBatch& operator=(const DeviceBatch&) = delete;
+
+  /// True once Fragment::push_device() consumed the batch; every accessor below then throws
+  /// std::logic_error.
+  [[nodiscard]] bool empty() const noexcept;
+
+  [[nodiscard]] std::uint64_t num_rows() const;
+  [[nodiscard]] std::uint32_t num_columns() const;
+  /// CUDA-visible ordinal of the GPU holding the data.
+  [[nodiscard]] int gpu_id() const;
+  /// Device bytes the batch occupies, as the engine accounts it.
+  [[nodiscard]] std::uint64_t size_bytes() const;
+
+  /// Address of a `cudf::table_view` over the data (borrowed; valid while this handle lives).
+  /// Use `sirius::ffi::table_view()` from <sirius/ffi_device.hpp>. Columns are in output order
+  /// with the cuDF carrier types of the fragment's output_types() / result_types().
+  [[nodiscard]] std::uintptr_t table_view_addr() const;
+
+  /// Export as Arrow C Device Data: writes an `ArrowDeviceArray` (device_type ARROW_DEVICE_CUDA,
+  /// a struct array with one child per column) at `out_device_array_addr` and, when
+  /// `out_schema_addr` is non-zero, its `ArrowSchema` there (column names `names[i]`, or
+  /// `col_<i>` when `names` is empty). Both are caller-owned and released per the Arrow ABI.
+  /// Zero-copy for fixed-width, string and nested columns; cuDF copies on the device where its
+  /// layout differs from Arrow's (BOOLEAN to a bitmap, and decimals narrower than 128 bits are
+  /// exported as cuDF's interop does). The array shares ownership of the batch.
+  /// Callable any number of times.
+  /// @throws std::invalid_argument on a null array address or a `names` count that is neither
+  ///         zero nor num_columns(); cuDF's interop errors otherwise.
+  void export_arrow_device(std::uintptr_t out_device_array_addr,
+                           std::uintptr_t out_schema_addr,
+                           const std::vector<std::string>& names = {}) const;
+
+ private:
+  struct Impl;
+  explicit DeviceBatch(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+
+  friend class Fragment;
+  friend SIRIUS_FFI_EXPORT std::unique_ptr<DeviceBatch> make_device_batch_from_table_addr(
+    Context& context, std::uintptr_t cudf_table_addr, int gpu_id);
 };
 
 /// One plan fragment of a multi-fragment query, executed on this process's [`Context`].
@@ -249,6 +478,18 @@ class SIRIUS_FFI_EXPORT Fragment {
   /// unsupported type (integer, boolean, varchar, and decimal keys are supported).
   void declare_output_hash_key(std::uint32_t column_index);
 
+  /// Restrict every parquet scan of local file `path` in this fragment's plan to the row
+  /// groups `row_groups` (0-based ordinals in the file's footer order; sorted and deduplicated
+  /// here; an empty list reads no rows). `path` is a plain path or a `file:` URI and must name
+  /// the file the plan's LocalFiles item names. The selection applies to every read of that
+  /// file in the plan; statistics pruning still applies within it. The columns read are the
+  /// ones the plan's ReadRel projects. Last call per path wins.
+  /// @throws after build(); std::invalid_argument on an empty path or a negative ordinal.
+  /// build() throws when no parquet scan of the plan reads `path` or the path is remote; run()
+  /// throws when an ordinal is past the file's row-group count.
+  void declare_parquet_row_groups(const std::string& path,
+                                  const std::vector<std::int32_t>& row_groups);
+
   /// Lower and plan `substrait_plan` against the declared streams.
   /// Creates a view `sirius_stream_<id>` for each declared input stream. A failed build() rolls
   /// back and leaves the Fragment unbuilt, so it may be called again.
@@ -291,6 +532,51 @@ class SIRIUS_FFI_EXPORT Fragment {
   std::size_t push_arrow(std::uint64_t stream_id,
                          std::uintptr_t arrow_array_stream_addr,
                          std::uint32_t sender_id);
+
+  /// Give one GPU-resident batch to declared input stream `stream_id` without a host round trip
+  /// and without copying. The batch is consumed: on success `batch.empty()` is true and only its
+  /// destructor may be called (the engine owns the data and may spill or consume it); on
+  /// failure the handle is unchanged. Does NOT close a sender: call close_input() when the
+  /// stream is complete. The batch's columns must have exactly the cuDF carrier types of the
+  /// stream's declared columns (as a DeviceBatch pulled from an output whose output_types()
+  /// were declared does), on the GPU the fragment ingests on (the lowest active GPU).
+  /// @throws std::logic_error before build, after run, after a push_arrow failed mid-stream, on
+  ///         an already consumed batch, or while an Arrow device array exported from the batch
+  ///         is still unreleased; std::invalid_argument on an undeclared stream, a batch of
+  ///         another Context, a column-count or type mismatch, or a batch on another GPU;
+  ///         std::runtime_error when the input already ended.
+  void push_device(std::uint64_t stream_id, DeviceBatch& batch);
+
+  /// Feed one Arrow C Device Data array into declared input stream `stream_id`. Takes ownership
+  /// of the `ArrowDeviceArray` at `device_array_addr` (the caller's struct has release ==
+  /// nullptr on return, success or failure); the `ArrowSchema` at `schema_addr` is borrowed.
+  /// The array must be a struct array on ARROW_DEVICE_CUDA whose device_id is the fragment's
+  /// ingest GPU. When every column already has the declared cuDF carrier type the device
+  /// buffers are used in place (zero-copy; the array is released when the engine drops the
+  /// batch); otherwise decimals of another width or scale are cast and the batch is copied on
+  /// the device. Either way nothing goes through host memory. Does NOT close a sender.
+  /// @throws as push_device; std::invalid_argument also for a null address, a released array,
+  ///         a non-CUDA device type, or a column cuDF cannot import or convert.
+  void push_arrow_device(std::uint64_t stream_id,
+                         std::uintptr_t device_array_addr,
+                         std::uintptr_t schema_addr);
+
+  /// Take the next batch parked on output stream `stream_id` of an intermediate fragment, as a
+  /// GPU-resident handle; nullptr when the stream is drained. Batches come in the order the
+  /// sink parked them. A batch the engine spilled to host while parked is brought back to the
+  /// GPU first. A fragment with one declared output and no partitioning is the device-side twin
+  /// of a result fragment: declare_output(id), build, run, then drain with this.
+  /// @throws before a successful run(), on an unknown id or a result fragment, or with the
+  ///         run's failure after a failed run().
+  [[nodiscard]] std::unique_ptr<DeviceBatch> pull_device(std::uint64_t stream_id);
+
+  /// Column names of a result fragment's output, in order.
+  /// @throws before build() or on an intermediate fragment.
+  [[nodiscard]] std::unique_ptr<std::vector<std::string>> result_names() const;
+
+  /// DuckDB type-name strings of a result fragment's output columns.
+  /// @throws before build() or on an intermediate fragment.
+  [[nodiscard]] std::unique_ptr<std::vector<std::string>> result_types() const;
 
   /// Move every batch on `source`'s output stream `source_stream_id` into this fragment's
   /// input stream `input_stream_id`, then close `sender_id` on it. Must be called after
@@ -349,7 +635,84 @@ class SIRIUS_FFI_EXPORT Fragment {
   explicit Fragment(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 
+  friend class PreparedFragment;
   friend SIRIUS_FFI_EXPORT std::unique_ptr<Fragment> make_fragment(Context& context);
+};
+
+/// A fragment declared and planned once, then executed any number of times.
+///
+/// Declare inputs/outputs exactly as on a Fragment, call prepare()/prepare_json() once, then
+/// call new_run() per execution. Each run is an ordinary built Fragment with its own input
+/// queues, bindings and result: push_arrow/push_device/relay_from/close_input, run(), then
+/// result_to_arrow() or pull_device(). Runs never share input bindings or results, and a run
+/// may be abandoned at any point without affecting the PreparedFragment or other runs.
+///
+/// What is done once (in prepare): JSON parsing, the plan's scan-input inspection, Substrait
+/// lowering, binding and optimization against the declared schema, and a full physical-plan
+/// generation that validates the plan (so an unsupported plan fails in prepare, not in the
+/// first run). What is repeated per new_run(): a copy of the optimized logical plan (or, when
+/// `replans()` is true, the lowering itself) and physical plan generation, because a Sirius
+/// physical plan owns its per-execution state and cannot be reset.
+///
+/// Threading: prepare() and new_run() take the Context's connection lock like Fragment::build.
+/// One PreparedFragment may be used from several threads as long as calls on it are not
+/// concurrent; the runs it produces follow Fragment's rules (executions on one Context are
+/// serialized). The Context must outlive the PreparedFragment and every run.
+class SIRIUS_FFI_EXPORT PreparedFragment {
+ public:
+  ~PreparedFragment();
+  PreparedFragment(const PreparedFragment&)            = delete;
+  PreparedFragment& operator=(const PreparedFragment&) = delete;
+
+  /// Same contracts as the Fragment methods of the same names; all throw after prepare().
+  void declare_input_column(std::uint64_t stream_id,
+                            const std::string& name,
+                            const std::string& type);
+  void declare_input_sender(std::uint64_t stream_id, std::uint32_t sender_id);
+  void declare_input_cardinality(std::uint64_t stream_id, std::uint64_t rows);
+  void declare_output(std::uint64_t stream_id);
+  void declare_output_broadcast();
+  void declare_output_hash_key(std::uint32_t column_index);
+  void declare_parquet_row_groups(const std::string& path,
+                                  const std::vector<std::int32_t>& row_groups);
+
+  /// Plan `substrait_plan` (serialized Substrait `Plan` bytes) against the declarations. A
+  /// failed prepare leaves the object unprepared and may be retried.
+  /// @throws if already prepared; otherwise as Fragment::build.
+  void prepare(const std::string& substrait_plan);
+
+  /// JSON twin of prepare(); parse errors throw std::invalid_argument.
+  void prepare_json(const std::string& json_plan);
+
+  /// A new, independent run state: a built Fragment ready for inputs and run(). Object-store
+  /// snapshots are captured per run, as by Fragment::build.
+  /// @throws std::logic_error before prepare(); otherwise as Fragment::build (for example when a
+  ///         file the plan reads changed or disappeared since prepare()).
+  [[nodiscard]] std::unique_ptr<Fragment> new_run();
+
+  /// True when new_run() repeats Substrait lowering because the optimized logical plan could
+  /// not be copied (DuckDB cannot serialize one of its operators); false when each run starts
+  /// from a copy of the plan optimized in prepare().
+  /// @throws std::logic_error before prepare().
+  [[nodiscard]] bool replans() const;
+
+  /// Number of new_run() calls that succeeded.
+  [[nodiscard]] std::uint64_t run_count() const noexcept;
+
+  /// Output column names / DuckDB type names. For a result fragment (no declared outputs)
+  /// these are the result's; for an intermediate one, names are empty and types are the
+  /// sink's (as Fragment::output_types()).
+  /// @throws std::logic_error before prepare().
+  [[nodiscard]] std::unique_ptr<std::vector<std::string>> output_names() const;
+  [[nodiscard]] std::unique_ptr<std::vector<std::string>> output_types() const;
+
+ private:
+  struct Impl;
+  explicit PreparedFragment(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+
+  friend SIRIUS_FFI_EXPORT std::unique_ptr<PreparedFragment> make_prepared_fragment(
+    Context& context);
 };
 
 /// Create a [`Context`] configured from built-in defaults.
@@ -370,6 +733,32 @@ SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_from_config(
 /// `Context(config_path, gpu_ids)`, with the same throws.
 SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_with_gpus(
   const std::vector<int>& gpu_ids, const std::string& config_path = {});
+
+/// Create a [`Context`] from `options`: config file, optional explicit GPU list (as
+/// make_context_with_gpus) and optional host allocator. With a host allocator set:
+///   - every host memory pool of the engine (the HOST tier: spilled batches, scan read buffers,
+///     host staging of results, and the small-buffer slabs cuDF uses for pinned host memory)
+///     is allocated through it, in pool-sized chunks, page-aligned;
+///   - the embedded DuckDB instance allocates through it (bind/optimizer scratch and the
+///     materialized result a result fragment holds until it is exported);
+///   - Arrow buffers of result_to_arrow()/execute_substrait*() streams are allocated through it.
+/// `allocate` returning nullptr surfaces as an exception classified kHostOutOfMemory.
+/// @throws std::invalid_argument when only one of the allocator callbacks is set, or as
+///         make_context_with_gpus for a bad GPU list; std::logic_error if another Context is
+///         alive; std::runtime_error on config or bring-up failure.
+SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_with_options(const ContextOptions& options);
+
+/// Create a [`PreparedFragment`] on `context`. The context must outlive it and its runs.
+SIRIUS_FFI_EXPORT std::unique_ptr<PreparedFragment> make_prepared_fragment(Context& context);
+
+/// Wrap a `cudf::table` the embedder built on active GPU `gpu_id` as a DeviceBatch (for
+/// Fragment::push_device). `cudf_table_addr` is the address of a `cudf::table`, which is moved
+/// from (left empty). Its buffers should come from `Context::device_resource_addr(gpu_id)` so
+/// they are accounted; any device memory valid on that GPU works. The typed wrapper is
+/// `sirius::ffi::make_device_batch()` in <sirius/ffi_device.hpp>.
+/// @throws std::invalid_argument on a null address or an inactive GPU.
+SIRIUS_FFI_EXPORT std::unique_ptr<DeviceBatch> make_device_batch_from_table_addr(
+  Context& context, std::uintptr_t cudf_table_addr, int gpu_id);
 
 /// Create a [`Fragment`] on `context`. The context must outlive it.
 SIRIUS_FFI_EXPORT std::unique_ptr<Fragment> make_fragment(Context& context);

@@ -39,6 +39,7 @@
 #include <substrait/plan.pb.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -1521,6 +1522,130 @@ TEST_CASE("FFI execute_substrait_json runs all 22 TPC-H queries from a corpus on
 {
   if (!sirius::test::has_gpus(2)) { SKIP("needs 2 GPUs"); }
   run_tpch_corpus({0, 1}, {}, 16ull << 30, 8ull << 30);
+}
+
+// A PreparedFragment must give, on every run, exactly what a direct execution of the same plan
+// gives. Runs every corpus query three ways on one GPU: execute_substrait_json, then two runs of
+// one prepared fragment. Needs only the plans (SIRIUS_TPCH_SUBSTRAIT_DIR/qNN.substrait.json) and
+// the data (SIRIUS_TPCH_DATA_DIR/input); SIRIUS_TPCH_QUERIES narrows the list. The engine config
+// is SIRIUS_TEST_INTEGRATION_CONFIG when set, else 3 GiB GPU / 4 GiB host.
+TEST_CASE("FFI prepared fragments match direct execution on a TPC-H corpus",
+          "[isolated_context][sirius_ffi][tpch][ffi_queryaccel]")
+{
+  auto const corpus = env_dir("SIRIUS_TPCH_SUBSTRAIT_DIR");
+  auto const data   = env_dir("SIRIUS_TPCH_DATA_DIR");
+  if (corpus.empty() || data.empty()) {
+    SKIP("set SIRIUS_TPCH_SUBSTRAIT_DIR and SIRIUS_TPCH_DATA_DIR to a TPC-H SF1 corpus and data");
+  }
+  std::vector<std::string> queries;
+  if (char const* only = std::getenv("SIRIUS_TPCH_QUERIES")) {
+    std::stringstream names(only);
+    for (std::string q; std::getline(names, q, ',');) {
+      queries.push_back(q);
+    }
+  } else {
+    for (int n = 1; n <= 22; ++n) {
+      char name[8];
+      std::snprintf(name, sizeof(name), "q%02d", n);
+      queries.emplace_back(name);
+    }
+  }
+
+  sirius::test::scratch_dir scratch("ffi_embedder_tpch_prepared");
+  char const* configured = std::getenv("SIRIUS_TEST_INTEGRATION_CONFIG");
+  auto const config      = configured != nullptr && *configured != '\0'
+                             ? std::string(configured)
+                             : write_tpch_config(scratch, 3ull << 30, 4ull << 30);
+  auto ctx               = sirius::ffi::make_context_with_gpus({0}, config);
+  std::size_t replanned  = 0;
+  std::vector<table> direct_results;
+  std::vector<std::vector<std::string>> direct_formats;
+  for (auto const& q : queries) {
+    INFO(q);
+    auto const plan_path = corpus / (q + ".substrait.json");
+    REQUIRE(fs::is_regular_file(plan_path));
+    auto const plan    = local_files_corpus_plan(plan_path, data / "input");
+    bool const ordered = corpus_plan_is_ordered(plan_path);
+    auto const normal  = [&](table rows) { return ordered ? rows : sorted_rows(std::move(rows)); };
+
+    ArrowArrayStream stream{};
+    ctx->execute_substrait_json(plan, reinterpret_cast<std::uintptr_t>(&stream));
+    std::vector<std::string> formats;
+    auto const direct = normal(collect_tpch_table(stream, formats));
+    direct_results.push_back(direct);
+    direct_formats.push_back(formats);
+
+    auto prepared = sirius::ffi::make_prepared_fragment(*ctx);
+    prepared->prepare_json(plan);
+    replanned += prepared->replans() ? 1 : 0;
+    for (int run_index = 0; run_index < 2; ++run_index) {
+      INFO("prepared run " << run_index << (prepared->replans() ? " (re-lowered)" : " (copied)"));
+      auto run = prepared->new_run();
+      run->run();
+      ArrowArrayStream out{};
+      run->result_to_arrow(reinterpret_cast<std::uintptr_t>(&out));
+      std::vector<std::string> run_formats;
+      auto const rows = normal(collect_tpch_table(out, run_formats));
+      REQUIRE(run_formats == formats);
+      require_matches(rows, direct, formats);
+    }
+    std::printf("[tpch-prepared] %s: PASS, %zu rows, %s\n",
+                q.c_str(),
+                direct.size(),
+                prepared->replans() ? "re-lowered per run" : "plan copied per run");
+  }
+  std::printf("[tpch-prepared] %zu of %zu queries re-lower per run\n", replanned, queries.size());
+
+  // The same queries on a Context whose host memory comes from an embedder allocator: results
+  // exported through the allocator (strings, decimals, dates, doubles, NULLs) must be identical.
+  ctx.reset();
+  struct malloc_allocator {
+    std::atomic<std::uint64_t> live{0};
+    static void* allocate(void* self, std::size_t bytes, std::size_t alignment) noexcept
+    {
+      void* pointer = nullptr;
+      if (::posix_memalign(
+            &pointer, std::max(alignment, sizeof(void*)), std::max<std::size_t>(bytes, 1)) != 0) {
+        return nullptr;
+      }
+      static_cast<malloc_allocator*>(self)->live.fetch_add(1);
+      return pointer;
+    }
+    static void deallocate(void* self, void* pointer, std::size_t) noexcept
+    {
+      static_cast<malloc_allocator*>(self)->live.fetch_sub(1);
+      ::free(pointer);
+    }
+  } allocator;
+  {
+    sirius::ffi::ContextOptions options;
+    options.config_path    = config;
+    options.gpu_ids        = {0};
+    options.host_allocator = {
+      &allocator, &malloc_allocator::allocate, &malloc_allocator::deallocate};
+    auto with_allocator = sirius::ffi::make_context_with_options(options);
+    for (std::size_t i = 0; i < queries.size(); ++i) {
+      INFO(queries[i] << " with a host allocator");
+      auto const plan_path = corpus / (queries[i] + ".substrait.json");
+      auto const plan      = local_files_corpus_plan(plan_path, data / "input");
+      bool const ordered   = corpus_plan_is_ordered(plan_path);
+      ArrowArrayStream stream{};
+      with_allocator->execute_substrait_json(plan, reinterpret_cast<std::uintptr_t>(&stream));
+      std::vector<std::string> formats;
+      auto rows = collect_tpch_table(stream, formats);
+      if (!ordered) { rows = sorted_rows(std::move(rows)); }
+      REQUIRE(formats == direct_formats[i]);
+      require_matches(rows, direct_results[i], formats);
+      REQUIRE(with_allocator->leak_report().live_export_bytes == 0);
+    }
+    REQUIRE(with_allocator->host_allocator_stats().unpinned_pools == 0);
+    REQUIRE(with_allocator->host_allocator_stats().failed_allocations == 0);
+    std::printf(
+      "[tpch-prepared] %zu queries match with a host allocator (%llu allocations)\n",
+      queries.size(),
+      static_cast<unsigned long long>(with_allocator->host_allocator_stats().total_allocations));
+  }
+  REQUIRE(allocator.live.load() == 0);
 }
 
 // ---------------------------------------------------------------------------
